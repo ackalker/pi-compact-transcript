@@ -5,6 +5,7 @@ import {
 	getAgentDir,
 	getMarkdownTheme,
 	ToolExecutionComponent,
+	UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import { type Component, Markdown, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -87,6 +88,9 @@ type RuntimeState = {
 	thinkingHidden: boolean;
 	currentThoughtHeading?: string;
 	thoughtAnchorId?: string;
+	// A user message was rendered since the last compact tool row, so the next
+	// tool row has to re-add the blank line pi's own leading spacer would draw.
+	pendingToolGap: boolean;
 };
 
 const DEFAULT_CONFIG: CompactTranscriptConfig = {
@@ -98,6 +102,10 @@ const DEFAULT_CONFIG: CompactTranscriptConfig = {
 const STATE_KEY = Symbol.for("pi-compact-transcript.state");
 const TOOL_PATCH_KEY = Symbol.for("pi-compact-transcript.tool-patch");
 const ASSISTANT_PATCH_KEY = Symbol.for("pi-compact-transcript.assistant-patch");
+const USER_PATCH_KEY = Symbol.for("pi-compact-transcript.user-patch");
+// Marks a user message component whose gap has already been counted, so
+// re-renders (settings changes, theme reloads) do not count it again.
+const USER_GAP_COUNTED_KEY = Symbol.for("pi-compact-transcript.user-gap-counted");
 
 // Persisted dismissal flag so users who decline are never asked again.
 const NAG_DISMISSED_KEY = "settingsNagDismissed";
@@ -179,6 +187,7 @@ function getState(): RuntimeState {
 		toolComponents: new Set(),
 		assistantComponents: new Set(),
 		thinkingHidden: true,
+		pendingToolGap: false,
 	};
 	const runtimeState = globalWithState[STATE_KEY]!;
 	// /reload keeps the global object alive; initialize fields added by newer
@@ -761,6 +770,17 @@ function patchToolExecutionComponent() {
 		}
 		state.toolComponents.add(this);
 
+		// Decide the gap once, when the row is created. pi creates transcript
+		// components in transcript order, so a user message since the previous row
+		// means this row starts the block and needs the blank line itself.
+		if (!this.__compactTranscriptGapDecided) {
+			this.__compactTranscriptGapDecided = true;
+			if (state.pendingToolGap) {
+				this.__compactTranscriptGap = true;
+				state.pendingToolGap = false;
+			}
+		}
+
 		const invalidate = () => {
 			this.invalidate();
 			this.ui?.requestRender?.();
@@ -820,8 +840,12 @@ function patchToolExecutionComponent() {
 	};
 
 	proto.render = function patchedRender(width: number) {
-		if (this.hideComponent || this.__compactTranscriptHidden) return [];
-		if (this.__compactTranscriptForceSelf) return this.selfRenderContainer.render(width);
+		if (this.hideComponent) return [];
+		if (this.__compactTranscriptHidden) return this.__compactTranscriptGap ? [""] : [];
+		if (this.__compactTranscriptForceSelf) {
+			const lines = this.selfRenderContainer.render(width);
+			return this.__compactTranscriptGap ? ["", ...lines] : lines;
+		}
 		return originalRender.call(this, width);
 	};
 
@@ -832,8 +856,9 @@ function patchToolExecutionComponent() {
 		proto.handleMouse = function patchedHandleMouse(event: any) {
 			if (this.hideComponent || this.__compactTranscriptHidden) return undefined;
 			if (!this.__compactTranscriptForceSelf) return originalHandleMouse.call(this, event);
-			// Only the tool row toggles; the thought ticker below it does not.
-			if (event?.y !== 0 || event.type !== "click" || event.button !== "left" || !this.result) return undefined;
+			// Only the tool row toggles; the gap line and the thought ticker do not.
+			const rowY = this.__compactTranscriptGap ? 1 : 0;
+			if (event?.y !== rowY || event.type !== "click" || event.button !== "left" || !this.result) return undefined;
 			this.setExpanded(!this.expanded);
 			return { handled: true };
 		};
@@ -909,7 +934,33 @@ function frameCommentary(component: any, message: any): void {
 			framed = true;
 		}
 	}
-	if (framed) component.contentContainer.addChild(new Spacer(1));
+	if (!framed) return;
+	component.contentContainer.addChild(new Spacer(1));
+	// The spacer above already separates this text from the next tool row.
+	state.pendingToolGap = false;
+}
+
+// pi puts a blank line above every tool row (a Spacer child of the component).
+// The compact row bypasses that child, so the transcript needs to know which
+// row is the first one after a user message and draw the blank line itself.
+function patchUserMessageComponent() {
+	const proto = UserMessageComponent.prototype as any;
+	if (typeof proto.rebuild !== "function") return;
+	const existing = proto[USER_PATCH_KEY] as { originalRebuild: (...args: any[]) => any } | undefined;
+	const originalRebuild = existing?.originalRebuild ?? proto.rebuild;
+
+	proto.rebuild = function patchedRebuild(this: any) {
+		if (!this[USER_GAP_COUNTED_KEY]) {
+			this[USER_GAP_COUNTED_KEY] = true;
+			// Not cleared on session start or agent start: pi creates the user
+			// message component after agent_start, so clearing here would drop the
+			// gap this marks. A leftover flag only adds a blank line where one fits.
+			state.pendingToolGap = true;
+		}
+		return originalRebuild.call(this);
+	};
+
+	proto[USER_PATCH_KEY] = { originalRebuild };
 }
 
 function patchAssistantMessageComponent() {
@@ -975,6 +1026,7 @@ function patchAssistantMessageComponent() {
 function patchRenderers() {
 	patchToolExecutionComponent();
 	patchAssistantMessageComponent();
+	patchUserMessageComponent();
 }
 
 // Re-render every transcript row we have touched so toggling applies to the

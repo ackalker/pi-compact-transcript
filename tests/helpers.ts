@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import { initTheme, ToolExecutionComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, type TUI } from "@earendil-works/pi-tui";
 import compactTranscript from "../extensions/compact-transcript.ts";
 
@@ -107,6 +107,8 @@ export function harness({ theme = plainTheme, trusted = false, cwd = process.cwd
 			created.updateResult({ content: [{ type: "text", text: "ok" }], isError: false, ...result }, false);
 			return created;
 		},
+		/** The row pi shows for a user prompt, created before the tools it triggers. */
+		userMessage: (text = "Do the thing.") => new UserMessageComponent(text),
 		/** Visible assistant text, which ends the current burst. */
 		assistantText: (text = "Next step.") =>
 			emit("message_update", {
